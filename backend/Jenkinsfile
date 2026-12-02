@@ -1,13 +1,63 @@
 pipeline {
     agent any
-    environment { MAVEN_OPTS = '-Djava.net.preferIPv4Stack=true' }
+    environment {
+        MAVEN_OPTS  = '-Djava.net.preferIPv4Stack=true'
+        IMAGE_LOCAL = 'backend-app:latest'
+        IMAGE_HUB   = 'amenilt/backend-app:latest'
+    }
     stages {
-        stage('Checkout') { steps { checkout scm } }
-        stage('Build Backend') {
+        stage('Checkout') {
+            steps { checkout scm }
+        }
+        stage('Build Maven') {
             steps { dir('backend') { sh 'mvn clean package -DskipTests' } }
         }
-        stage('Archive') {
-            steps { archiveArtifacts artifacts: 'backend/target/*.jar', fingerprint: true }
+        stage('Docker Build') {
+            steps { sh 'docker build -t $IMAGE_LOCAL ./backend' }
+        }
+        stage('Docker Push') {
+            steps {
+                withCredentials([usernamePassword(credentialsId: 'dockerhub-credentials', usernameVariable: 'REG_USER', passwordVariable: 'REG_PASS')]) {
+                    sh '''
+                        echo "$REG_PASS" | docker login -u "$REG_USER" --password-stdin
+                        docker tag $IMAGE_LOCAL $IMAGE_HUB
+                        docker push $IMAGE_HUB
+                        docker logout
+                    '''
+                }
+            }
+        }
+        stage('Deploy MySQL') {
+            steps {
+                sh '''
+                    docker network create app-net || true
+                    docker rm -f mysql || true
+                    docker run -d --name mysql --network app-net -e MYSQL_ROOT_PASSWORD=root -e MYSQL_DATABASE=test_db -v mysql-pipeline-data:/var/lib/mysql mysql:8.0
+                    for i in $(seq 1 30); do docker exec mysql mysqladmin ping -h localhost -uroot -proot --silent && break; sleep 5; done
+                '''
+            }
+        }
+        stage('Deploy Backend') {
+            steps {
+                withCredentials([usernamePassword(credentialsId: 'dockerhub-credentials', usernameVariable: 'REG_USER', passwordVariable: 'REG_PASS')]) {
+                    sh '''
+                        echo "$REG_PASS" | docker login -u "$REG_USER" --password-stdin
+                        docker rm -f backend-app || true
+                        docker pull $IMAGE_HUB
+                        docker run -d --name backend-app --network app-net -p 8082:8080 -e SPRING_DATASOURCE_URL="jdbc:mysql://mysql:3306/test_db?createDatabaseIfNotExist=true" -e SPRING_DATASOURCE_USERNAME=root -e SPRING_DATASOURCE_PASSWORD=root $IMAGE_HUB
+                        docker logout
+                    '''
+                }
+            }
+        }
+        stage('Verification') {
+            steps {
+                sh '''
+                    sleep 40
+                    docker ps
+                    docker logs backend-app
+                '''
+            }
         }
     }
 }
